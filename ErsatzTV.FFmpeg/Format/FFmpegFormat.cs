@@ -11,4 +11,5 @@ public class FFmpegFormat
     public const string NV12 = "nv12";
     public const string NV15 = "nv15";
     public const string VAAPI = "vaapi";
+    public const string DRMPRIME = "drm_prime";
 }
