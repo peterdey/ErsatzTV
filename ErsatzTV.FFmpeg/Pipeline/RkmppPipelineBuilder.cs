@@ -3,6 +3,7 @@ using ErsatzTV.FFmpeg.Decoder;
 using ErsatzTV.FFmpeg.Encoder;
 using ErsatzTV.FFmpeg.Encoder.Rkmpp;
 using ErsatzTV.FFmpeg.Filter;
+using ErsatzTV.FFmpeg.Filter.Rkmpp;
 using ErsatzTV.FFmpeg.Format;
 using ErsatzTV.FFmpeg.GlobalOption.HardwareAcceleration;
 using ErsatzTV.FFmpeg.OutputFormat;
@@ -132,29 +133,99 @@ public class RkmppPipelineBuilder : SoftwarePipelineBuilder
     {
         var result = new List<IPipelineFilterStep>();
 
-        foreach (IPixelFormat pixelFormat in desiredPixelFormat)
+        // Ignore the desiredPixelFormat: We only accept drm_prime for Rkmpp
+        var pixelFormat = desiredPixelFormat.Match(
+            pf => new PixelFormatDrmPrime(FFmpegFormat.DRMPRIME, pf.BitDepth),
+            () => new PixelFormatDrmPrime(FFmpegFormat.DRMPRIME, 8)
+        );
+
+        if (!videoStream.ColorParams.IsBt709)
         {
-            if (!videoStream.ColorParams.IsBt709)
-            {
-                // _logger.LogDebug("Adding colorspace filter");
-                var colorspace = new ColorspaceFilter(currentState, videoStream, pixelFormat);
-                currentState = colorspace.NextState(currentState);
-                result.Add(colorspace);
-            }
-
-            if (currentState.PixelFormat.Map(f => f.FFmpegName) != pixelFormat.FFmpegName)
-            {
-                _logger.LogDebug(
-                    "Format {A} doesn't equal {B}",
-                    currentState.PixelFormat.Map(f => f.FFmpegName),
-                    pixelFormat.FFmpegName);
-
-                //result.Add(new PixelFormatFilter(pixelFormat));
-            }
-
-            pipelineSteps.Add(new PixelFormatOutputOption(pixelFormat));
+            _logger.LogDebug("Adding colorspace filter");
+            var colorspace = new ColorspaceFilter(currentState, videoStream, pixelFormat);
+            currentState = colorspace.NextState(currentState);
+            result.Add(colorspace);
         }
 
+        if (currentState.PixelFormat.Map(f => f.FFmpegName) != pixelFormat.FFmpegName)
+        {
+            _logger.LogDebug(
+                "Format {A} doesn't equal {B}",
+                currentState.PixelFormat.Map(f => f.FFmpegName),
+                pixelFormat.FFmpegName);
+
+            //result.Add(new PixelFormatFilter(pixelFormat));
+        }
+
+        _logger.LogDebug("Adding PixelFormatOutputOption: {PixelFormat}", pixelFormat);
+        pipelineSteps.Add(new PixelFormatOutputOption(pixelFormat));
+
+        // Future: also need to check (ffmpegState.EncoderHardwareAccelerationMode == HardwareAccelerationMode.Rkmpp)
+        if (currentState.FrameDataLocation == FrameDataLocation.Software)
+        {
+            bool setFormat = result.All(f => f is not RkmppFormatFilter && f is not PixelFormatFilter);
+            result.Add(new HardwareUploadRkmppFilter(setFormat));
+        }
+
+
         return result;
+    }
+
+    protected override FrameState SetScale(
+        VideoInputFile videoInputFile,
+        VideoStream videoStream,
+        PipelineContext context,
+        FFmpegState ffmpegState,
+        FrameState desiredState,
+        FrameState currentState)
+    {
+        IPipelineFilterStep scaleStep;
+        var temp = false;
+
+        /* if (currentState.ScaledSize != desiredState.ScaledSize && ffmpegState is
+            {
+                DecoderHardwareAccelerationMode: HardwareAccelerationMode.None,
+                EncoderHardwareAccelerationMode: HardwareAccelerationMode.None
+            } && context is { HasWatermark: false, HasSubtitleOverlay: false, ShouldDeinterlace: false } ||
+            ffmpegState.DecoderHardwareAccelerationMode != HardwareAccelerationMode.Rkmpp) */
+        if (temp)
+        {
+            scaleStep = new ScaleFilter(
+                currentState,
+                desiredState.ScaledSize,
+                desiredState.PaddedSize,
+                desiredState.CroppedSize,
+                VideoStream.IsAnamorphicEdgeCase);
+        }
+        else
+        {
+            scaleStep = new ScaleRkmppFilter(
+                currentState with
+                {
+                    PixelFormat = //context.HasWatermark ||
+                    //context.HasSubtitleOverlay ||
+                    // (desiredState.ScaledSize != desiredState.PaddedSize) ||
+                    // context.HasSubtitleText ||
+                    ffmpegState is
+                    {
+                        DecoderHardwareAccelerationMode: HardwareAccelerationMode.Rkmpp,
+                        EncoderHardwareAccelerationMode: HardwareAccelerationMode.None
+                    }
+                        ? desiredState.PixelFormat.Map(pf => (IPixelFormat)new PixelFormatDrmPrime(pf.Name))
+                        : Option<IPixelFormat>.None
+                },
+                desiredState.ScaledSize,
+                desiredState.PaddedSize,
+                desiredState.CroppedSize,
+                VideoStream.IsAnamorphicEdgeCase);
+        }
+
+        if (!string.IsNullOrWhiteSpace(scaleStep.Filter))
+        {
+            currentState = scaleStep.NextState(currentState);
+            videoInputFile.FilterSteps.Add(scaleStep);
+        }
+
+        return currentState;
     }
 }
